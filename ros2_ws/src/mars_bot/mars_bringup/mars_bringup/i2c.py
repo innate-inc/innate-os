@@ -288,7 +288,9 @@ class I2CManager:
         success = self._send_command(self.CMD_CALIBRATE, data)
         if success:
             self.calibration_requested = False  # Clear after sending
-            self.pose_deadline = time.monotonic() + MCU_CALIBRATION_S + MCU_SILENCE_S
+            # A write landing proves nothing about the read path: only a pose lifts a silence stop.
+            if not self.is_mcu_silent():
+                self.pose_deadline = time.monotonic() + MCU_CALIBRATION_S + MCU_SILENCE_S
         return success
 
     def _communication_loop(self):
