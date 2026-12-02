@@ -21,6 +21,25 @@ from rclpy.timer import Timer
 from brain_client.common.logging import UniversalLogger
 from brain_client.skills.types import SkillCancelled, cancellable_sleep
 
+# /odom can freeze while still publishing (a wedged MCU read; a skill keeps its last message), and
+# a healthy base shows a command ~0.5 s late: a closed move stops once the reading it steers on
+# has stood still this long under its commands.
+ODOM_STALL_S = 1.5
+
+
+class _OdomWatch:
+    """Times how long the odometry reading a closed move steers on has stood still."""
+
+    def __init__(self, reading: float) -> None:
+        self._reading = reading
+        self._changed_at = time.monotonic()
+
+    def seconds_still(self, reading: float) -> float:
+        now = time.monotonic()
+        if reading != self._reading:
+            self._reading, self._changed_at = reading, now
+        return now - self._changed_at
+
 
 class Mobility:
     """High-level interface for base (wheel) motion.
@@ -192,7 +211,8 @@ class Mobility:
         """Rotate in place by `angle` rad (positive = counter-clockwise),
         closed on odometry yaw (open-loop if get_xyt yields None). Returns
         True once the yaw error is within `tolerance` (or open-loop best
-        effort), False on timeout or odometry loss."""
+        effort), False on timeout, odometry loss, or once the yaw has stood
+        still for ODOM_STALL_S under its commands."""
         logger = logger or self.logger
         try:
             xyt = get_xyt()
@@ -204,6 +224,7 @@ class Mobility:
                 return True
             target = xyt[2] + angle
             err = math.atan2(math.sin(angle), math.cos(angle))
+            yaw_watch = _OdomWatch(xyt[2])
             t0 = time.time()
             while time.time() - t0 < timeout:
                 xyt = get_xyt()
@@ -213,6 +234,12 @@ class Mobility:
                 err = math.atan2(math.sin(target - xyt[2]), math.cos(target - xyt[2]))
                 if abs(err) < tolerance:
                     return True
+                if yaw_watch.seconds_still(xyt[2]) > ODOM_STALL_S:
+                    logger.warning(
+                        f"[mobility] odometry yaw stood still through {ODOM_STALL_S} s of rotate_by, "
+                        f"{math.degrees(err):.1f}° short — stopping"
+                    )
+                    return False
                 wz = max(-wz_max, min(wz_max, kp * err))
                 if abs(wz) < wz_min:
                     wz = math.copysign(wz_min, wz)
@@ -230,7 +257,8 @@ class Mobility:
         """Drive straight by `dist` m (negative = backwards), closed on
         odometry position (open-loop if get_xyt yields None). Returns True
         once the remaining distance is within `tolerance` (a `dist` under
-        `tolerance` is a no-op), False on timeout or odometry loss."""
+        `tolerance` is a no-op), False on timeout, odometry loss, or once the
+        position has stood still for ODOM_STALL_S under its commands."""
         logger = logger or self.logger
         if abs(dist) < tolerance:
             return True
@@ -244,15 +272,23 @@ class Mobility:
                 return True
             x0, y0 = xyt[0], xyt[1]
             err = abs(dist)
+            travel_watch = _OdomWatch(0.0)
             t0 = time.time()
             while time.time() - t0 < timeout:
                 xyt = get_xyt()
                 if xyt is None:
                     logger.warning("[mobility] odom lost mid-drive — stopping short")
                     return False
-                err = abs(dist) - math.hypot(xyt[0] - x0, xyt[1] - y0)
+                travelled_m = math.hypot(xyt[0] - x0, xyt[1] - y0)
+                err = abs(dist) - travelled_m
                 if err < tolerance:
                     return True
+                if travel_watch.seconds_still(travelled_m) > ODOM_STALL_S:
+                    logger.warning(
+                        f"[mobility] odometry position stood still through {ODOM_STALL_S} s of drive, "
+                        f"{err:.2f} m short — stopping"
+                    )
+                    return False
                 v = math.copysign(max(v_min, min(v_max, kp * err)), dist)
                 self.send_cmd_vel(v, 0.0, 0.15)
                 cancellable_sleep(0.08)

@@ -18,7 +18,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
 
 from mars_bringup.battery import BatteryManager
-from mars_bringup.i2c import I2CManager
+from mars_bringup.i2c import MCU_SILENCE_S, I2CManager
 
 
 class Bringup(Node):
@@ -139,6 +139,7 @@ class Bringup(Node):
 
         # Pose history for twist estimation: (monotonic time, x, y, yaw)
         self._twist_history = deque()
+        self._mcu_silent = False
 
         # Create battery state publisher
         self.battery_pub = self.create_publisher(
@@ -234,7 +235,12 @@ class Bringup(Node):
         return response
 
     def _publish_odometry(self):
-        """Publish odometry data, transform, and battery state from I2C readings."""
+        """Publish the MCU's latest pose as /odom and odom->base_link; nothing while the MCU is silent.
+        Re-stamping its last pose would look like healthy 30 Hz odometry to every consumer."""
+        mcu_silent = self.i2c_manager.is_mcu_silent()
+        self._report_mcu_silence(mcu_silent)
+        if mcu_silent:
+            return
         transform = self.i2c_manager.current_transform
 
         # Always stamp with current time so downstream consumers (AMCL, costmaps)
@@ -274,6 +280,26 @@ class Bringup(Node):
 
         # Publish the odometry message
         self.odom_pub.publish(odom)
+
+    def _report_mcu_silence(self, mcu_silent: bool) -> None:
+        if mcu_silent == self._mcu_silent:
+            return
+        self._mcu_silent = mcu_silent
+        if mcu_silent:
+            self.get_logger().error(
+                f"No pose from the drive MCU for {MCU_SILENCE_S:.0f} s: the base is stopped and /odom and "
+                f"odom->base_link are paused until it answers. Reads since its last pose: "
+                f"{self._describe_read_failures()}. "
+                "`innate restart` re-initializes the I2C link."
+            )
+        else:
+            self.get_logger().warning("The drive MCU answers again: the base and /odom resumed")
+
+    def _describe_read_failures(self) -> str:
+        failures = dict(self.i2c_manager.read_failures)  # a copy: the I2C thread keeps counting
+        if not failures:
+            return "none failed and none returned a pose (is the I2C thread stuck?)"
+        return ", ".join(f"{count} x {kind}" for kind, count in failures.items())
 
     def _publish_battery(self):
         """Publish battery state at low frequency (0.2Hz)."""

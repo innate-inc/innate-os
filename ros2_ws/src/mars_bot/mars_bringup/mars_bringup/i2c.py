@@ -10,6 +10,7 @@ Commands: WASD for movement, space to stop, additional controls for LEDs/status
 import struct
 import threading
 import time
+from collections import Counter
 
 import smbus2 as smbus
 from geometry_msgs.msg import TransformStamped
@@ -18,6 +19,12 @@ from rclpy.node import Node
 # CRC-8/MAXIM constants
 CRC8_POLY = 0x8C
 CRC8_INIT = 0x00
+
+# The MCU's read path can wedge while commands still reach the motors. After this long with no
+# pose the base is stopped and /odom paused: nothing may steer on a pose that no longer follows.
+MCU_SILENCE_S = 1.0
+# The firmware answers nothing while it calibrates (a blocking delay(1000)).
+MCU_CALIBRATION_S = 1.0
 
 
 class I2CManager:
@@ -73,6 +80,9 @@ class I2CManager:
         # -------------------------
         # Initialize zero transform for odom->base_link using a dedicated method.
         self.current_transform = self._initialize_transform()
+        # monotonic time by which the MCU owes its next pose; boot counts as one so a slow first answer is no fault
+        self.pose_deadline = time.monotonic() + MCU_SILENCE_S
+        self.read_failures = Counter()  # the failed reads since the last pose, by kind
         self.battery_voltage = 0.0
         self.motor_temperature = 0.0
         self.fault_code = 0
@@ -145,10 +155,12 @@ class I2CManager:
             data = self.bus.read_i2c_block_data(self.device_address, 0x00, 8)
 
             if len(data) != 8:
+                self.read_failures["short reply"] += 1
                 return None
 
             # Check if response is empty (all zeros or first byte is 0)
             if data[0] == 0x00:
+                self.read_failures["empty reply"] += 1
                 if self.debug:
                     self.logger.debug("Received empty response from MCU")
                 return None
@@ -159,6 +171,7 @@ class I2CManager:
             calculated_crc = self._calculate_crc(message)
 
             if received_crc != calculated_crc:
+                self.read_failures["CRC mismatch"] += 1
                 if self.debug:
                     self.logger.debug(f"CRC mismatch: expected 0x{calculated_crc:02X}, got 0x{received_crc:02X}")
                 return None
@@ -170,6 +183,7 @@ class I2CManager:
             return True
 
         except Exception as e:
+            self.read_failures[f"{type(e).__name__}: {e}"] += 1
             if self.debug:
                 self.logger.debug(f"Failed to read response: {e}")
             return None
@@ -186,6 +200,8 @@ class I2CManager:
             except struct.error as e:
                 self.logger.error(f"Failed to unpack movement response: {e}")
                 return
+            self.pose_deadline = time.monotonic() + MCU_SILENCE_S
+            self.read_failures.clear()
             now = self.node.get_clock().now().to_msg()
             self.current_transform.header.stamp = now
             self.current_transform.header.frame_id = "odom"
@@ -231,10 +247,9 @@ class I2CManager:
             self.logger.warning(f"Unknown Response ID: {resp_id}")
 
     def _send_move_command(self):
-        """Send movement command with timeout handling"""
-        current_time = time.time()
-        if current_time - self.last_speed_command_time > self.speed_command_timeout:
-            # Timeout exceeded, send zero speed
+        """Send the latest /cmd_vel, or zero once /cmd_vel or the MCU's poses have gone quiet."""
+        cmd_vel_is_stale = time.time() - self.last_speed_command_time > self.speed_command_timeout
+        if cmd_vel_is_stale or self.is_mcu_silent():
             speed, turn = 0.0, 0.0
         else:
             speed, turn = self.latest_speed
@@ -273,6 +288,9 @@ class I2CManager:
         success = self._send_command(self.CMD_CALIBRATE, data)
         if success:
             self.calibration_requested = False  # Clear after sending
+            # A write landing proves nothing about the read path: only a pose lifts a silence stop.
+            if not self.is_mcu_silent():
+                self.pose_deadline = time.monotonic() + MCU_CALIBRATION_S + MCU_SILENCE_S
         return success
 
     def _communication_loop(self):
@@ -300,6 +318,9 @@ class I2CManager:
                 time.sleep(sleep_time)
 
     # Public interface functions
+    def is_mcu_silent(self) -> bool:
+        return time.monotonic() > self.pose_deadline
+
     def set_speed_command(self, v: float, omega: float):
         """
         Sets the desired linear and angular velocities.
