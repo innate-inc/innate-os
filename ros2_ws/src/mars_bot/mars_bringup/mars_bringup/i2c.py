@@ -10,6 +10,7 @@ Commands: WASD for movement, space to stop, additional controls for LEDs/status
 import struct
 import threading
 import time
+from collections import Counter
 
 import smbus2 as smbus
 from geometry_msgs.msg import TransformStamped
@@ -75,6 +76,7 @@ class I2CManager:
         self.current_transform = self._initialize_transform()
         # monotonic time of the last valid pose; boot counts as one so a slow first answer is not a fault
         self.last_pose_time = time.monotonic()
+        self.read_failures = Counter()  # the failed reads since that pose, by kind
         self.battery_voltage = 0.0
         self.motor_temperature = 0.0
         self.fault_code = 0
@@ -147,10 +149,12 @@ class I2CManager:
             data = self.bus.read_i2c_block_data(self.device_address, 0x00, 8)
 
             if len(data) != 8:
+                self.read_failures["short reply"] += 1
                 return None
 
             # Check if response is empty (all zeros or first byte is 0)
             if data[0] == 0x00:
+                self.read_failures["empty reply"] += 1
                 if self.debug:
                     self.logger.debug("Received empty response from MCU")
                 return None
@@ -161,6 +165,7 @@ class I2CManager:
             calculated_crc = self._calculate_crc(message)
 
             if received_crc != calculated_crc:
+                self.read_failures["CRC mismatch"] += 1
                 if self.debug:
                     self.logger.debug(f"CRC mismatch: expected 0x{calculated_crc:02X}, got 0x{received_crc:02X}")
                 return None
@@ -172,6 +177,7 @@ class I2CManager:
             return True
 
         except Exception as e:
+            self.read_failures[f"{type(e).__name__}: {e}"] += 1
             if self.debug:
                 self.logger.debug(f"Failed to read response: {e}")
             return None
@@ -189,6 +195,7 @@ class I2CManager:
                 self.logger.error(f"Failed to unpack movement response: {e}")
                 return
             self.last_pose_time = time.monotonic()
+            self.read_failures.clear()
             now = self.node.get_clock().now().to_msg()
             self.current_transform.header.stamp = now
             self.current_transform.header.frame_id = "odom"

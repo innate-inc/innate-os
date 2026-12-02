@@ -291,10 +291,17 @@ class Bringup(Node):
         if mcu_silent:
             self.get_logger().error(
                 f"No pose from the drive MCU for {MCU_SILENCE_S:.0f} s: /odom and odom->base_link are paused "
-                "until it answers. `innate restart` re-initializes the I2C link."
+                f"until it answers. Reads since its last pose: {self._describe_read_failures()}. "
+                "`innate restart` re-initializes the I2C link."
             )
         else:
             self.get_logger().warning("The drive MCU answers again: /odom resumed")
+
+    def _describe_read_failures(self) -> str:
+        failures = dict(self.i2c_manager.read_failures)  # a copy: the I2C thread keeps counting
+        if not failures:
+            return "none failed and none returned a pose (is the I2C thread stuck?)"
+        return ", ".join(f"{count} x {kind}" for kind, count in failures.items())
 
     def _publish_battery(self):
         """Publish battery state at low frequency (0.2Hz)."""
