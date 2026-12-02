@@ -18,11 +18,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
 
 from mars_bringup.battery import BatteryManager
-from mars_bringup.i2c import I2CManager
-
-# The MCU's read path can wedge while commands still reach the motors. Re-stamping the
-# last pose would look like healthy 30 Hz odometry to every consumer; silence fails loudly.
-MCU_SILENCE_S = 1.0
+from mars_bringup.i2c import MCU_SILENCE_S, I2CManager
 
 
 class Bringup(Node):
@@ -239,8 +235,9 @@ class Bringup(Node):
         return response
 
     def _publish_odometry(self):
-        """Publish the MCU's latest pose as /odom and odom->base_link; nothing while the MCU is silent."""
-        mcu_silent = time.monotonic() - self.i2c_manager.last_pose_time > MCU_SILENCE_S
+        """Publish the MCU's latest pose as /odom and odom->base_link; nothing while the MCU is silent.
+        Re-stamping its last pose would look like healthy 30 Hz odometry to every consumer."""
+        mcu_silent = self.i2c_manager.is_mcu_silent()
         self._report_mcu_silence(mcu_silent)
         if mcu_silent:
             return
@@ -290,12 +287,13 @@ class Bringup(Node):
         self._mcu_silent = mcu_silent
         if mcu_silent:
             self.get_logger().error(
-                f"No pose from the drive MCU for {MCU_SILENCE_S:.0f} s: /odom and odom->base_link are paused "
-                f"until it answers. Reads since its last pose: {self._describe_read_failures()}. "
+                f"No pose from the drive MCU for {MCU_SILENCE_S:.0f} s: the base is stopped and /odom and "
+                f"odom->base_link are paused until it answers. Reads since its last pose: "
+                f"{self._describe_read_failures()}. "
                 "`innate restart` re-initializes the I2C link."
             )
         else:
-            self.get_logger().warning("The drive MCU answers again: /odom resumed")
+            self.get_logger().warning("The drive MCU answers again: the base and /odom resumed")
 
     def _describe_read_failures(self) -> str:
         failures = dict(self.i2c_manager.read_failures)  # a copy: the I2C thread keeps counting

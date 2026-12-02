@@ -20,6 +20,12 @@ from rclpy.node import Node
 CRC8_POLY = 0x8C
 CRC8_INIT = 0x00
 
+# The MCU's read path can wedge while commands still reach the motors. After this long with no
+# pose the base is stopped and /odom paused: nothing may steer on a pose that no longer follows.
+MCU_SILENCE_S = 1.0
+# The firmware answers nothing while it calibrates (a blocking delay(1000)).
+MCU_CALIBRATION_S = 1.0
+
 
 class I2CManager:
     # Command definitions (Jetson → MCU)
@@ -74,9 +80,9 @@ class I2CManager:
         # -------------------------
         # Initialize zero transform for odom->base_link using a dedicated method.
         self.current_transform = self._initialize_transform()
-        # monotonic time of the last valid pose; boot counts as one so a slow first answer is not a fault
-        self.last_pose_time = time.monotonic()
-        self.read_failures = Counter()  # the failed reads since that pose, by kind
+        # monotonic time by which the MCU owes its next pose; boot counts as one so a slow first answer is no fault
+        self.pose_deadline = time.monotonic() + MCU_SILENCE_S
+        self.read_failures = Counter()  # the failed reads since the last pose, by kind
         self.battery_voltage = 0.0
         self.motor_temperature = 0.0
         self.fault_code = 0
@@ -194,7 +200,7 @@ class I2CManager:
             except struct.error as e:
                 self.logger.error(f"Failed to unpack movement response: {e}")
                 return
-            self.last_pose_time = time.monotonic()
+            self.pose_deadline = time.monotonic() + MCU_SILENCE_S
             self.read_failures.clear()
             now = self.node.get_clock().now().to_msg()
             self.current_transform.header.stamp = now
@@ -241,10 +247,9 @@ class I2CManager:
             self.logger.warning(f"Unknown Response ID: {resp_id}")
 
     def _send_move_command(self):
-        """Send movement command with timeout handling"""
-        current_time = time.time()
-        if current_time - self.last_speed_command_time > self.speed_command_timeout:
-            # Timeout exceeded, send zero speed
+        """Send the latest /cmd_vel, or zero once /cmd_vel or the MCU's poses have gone quiet."""
+        cmd_vel_is_stale = time.time() - self.last_speed_command_time > self.speed_command_timeout
+        if cmd_vel_is_stale or self.is_mcu_silent():
             speed, turn = 0.0, 0.0
         else:
             speed, turn = self.latest_speed
@@ -283,6 +288,7 @@ class I2CManager:
         success = self._send_command(self.CMD_CALIBRATE, data)
         if success:
             self.calibration_requested = False  # Clear after sending
+            self.pose_deadline = time.monotonic() + MCU_CALIBRATION_S + MCU_SILENCE_S
         return success
 
     def _communication_loop(self):
@@ -310,6 +316,9 @@ class I2CManager:
                 time.sleep(sleep_time)
 
     # Public interface functions
+    def is_mcu_silent(self) -> bool:
+        return time.monotonic() > self.pose_deadline
+
     def set_speed_command(self, v: float, omega: float):
         """
         Sets the desired linear and angular velocities.

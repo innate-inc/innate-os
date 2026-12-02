@@ -25,8 +25,9 @@
                     <ReactiveFallback name="FollowPathRecoveryFallback">
                         <GoalUpdated/>
                         <!-- BackUp measures on the newest odom->base_link however old, with no collision
-                             check (simulate_ahead_time 0): a frozen odom would reverse for the 10 s default. -->
-                        <BackUp backup_dist="0.15" backup_speed="0.3" time_allowance="1.5"/>
+                             check (simulate_ahead_time 0): a frozen odom would reverse for the 10 s default.
+                             A healthy one needs about 2 s: near the goal the approach scaler holds it to 0.09 m/s. -->
+                        <BackUp backup_dist="0.15" backup_speed="0.3" time_allowance="3.0"/>
                         <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap"/>
                     </ReactiveFallback>
                 </RecoveryNode>
@@ -42,7 +43,7 @@
                          repaints map speckle immediately); a spin feeds AMCL fresh
                          scan matches so localization can reconverge. -->
                     <Spin spin_dist="1.57"/>
-                    <BackUp backup_dist="0.15" backup_speed="0.3" time_allowance="1.5"/>
+                    <BackUp backup_dist="0.15" backup_speed="0.3" time_allowance="3.0"/>
                     <Wait wait_duration="2"/>
                 </RoundRobin>
             </ReactiveFallback>
