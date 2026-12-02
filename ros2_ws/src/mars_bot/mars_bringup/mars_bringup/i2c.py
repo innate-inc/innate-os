@@ -73,6 +73,8 @@ class I2CManager:
         # -------------------------
         # Initialize zero transform for odom->base_link using a dedicated method.
         self.current_transform = self._initialize_transform()
+        # monotonic time of the last valid pose; boot counts as one so a slow first answer is not a fault
+        self.last_pose_time = time.monotonic()
         self.battery_voltage = 0.0
         self.motor_temperature = 0.0
         self.fault_code = 0
@@ -186,6 +188,7 @@ class I2CManager:
             except struct.error as e:
                 self.logger.error(f"Failed to unpack movement response: {e}")
                 return
+            self.last_pose_time = time.monotonic()
             now = self.node.get_clock().now().to_msg()
             self.current_transform.header.stamp = now
             self.current_transform.header.frame_id = "odom"

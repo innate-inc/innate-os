@@ -21,6 +21,11 @@ from rclpy.timer import Timer
 from brain_client.common.logging import UniversalLogger
 from brain_client.skills.types import SkillCancelled, cancellable_sleep
 
+# The base answers ~0.5 s late, and /odom can freeze while still publishing (a wedged MCU read; a
+# skill keeps its last message): a closed move stops once it has commanded its whole target plus
+# this many seconds at top speed.
+MOVE_SLACK_S = 1.0
+
 
 class Mobility:
     """High-level interface for base (wheel) motion.
@@ -192,7 +197,8 @@ class Mobility:
         """Rotate in place by `angle` rad (positive = counter-clockwise),
         closed on odometry yaw (open-loop if get_xyt yields None). Returns
         True once the yaw error is within `tolerance` (or open-loop best
-        effort), False on timeout or odometry loss."""
+        effort), False on timeout, odometry loss, or once it has commanded
+        `angle` plus MOVE_SLACK_S at `wz_max` without odometry seeing it."""
         logger = logger or self.logger
         try:
             xyt = get_xyt()
@@ -204,6 +210,7 @@ class Mobility:
                 return True
             target = xyt[2] + angle
             err = math.atan2(math.sin(angle), math.cos(angle))
+            commanded_rad = 0.0
             t0 = time.time()
             while time.time() - t0 < timeout:
                 xyt = get_xyt()
@@ -213,11 +220,18 @@ class Mobility:
                 err = math.atan2(math.sin(target - xyt[2]), math.cos(target - xyt[2]))
                 if abs(err) < tolerance:
                     return True
+                if commanded_rad > abs(angle) + wz_max * MOVE_SLACK_S:
+                    logger.warning(
+                        f"[mobility] rotate_by commanded {math.degrees(commanded_rad):.0f}° for "
+                        f"{math.degrees(angle):.1f}° and odometry is still {math.degrees(err):.1f}° short — stopping"
+                    )
+                    return False
                 wz = max(-wz_max, min(wz_max, kp * err))
                 if abs(wz) < wz_min:
                     wz = math.copysign(wz_min, wz)
                 self.send_cmd_vel(0.0, wz, 0.15)
                 cancellable_sleep(0.08)
+                commanded_rad += abs(wz) * 0.08
             logger.warning(
                 f"[mobility] rotate_by timed out after {timeout}s "
                 f"({math.degrees(angle):.1f}° requested, {math.degrees(err):.1f}° short)"
@@ -230,7 +244,9 @@ class Mobility:
         """Drive straight by `dist` m (negative = backwards), closed on
         odometry position (open-loop if get_xyt yields None). Returns True
         once the remaining distance is within `tolerance` (a `dist` under
-        `tolerance` is a no-op), False on timeout or odometry loss."""
+        `tolerance` is a no-op), False on timeout, odometry loss, or once it
+        has commanded `dist` plus MOVE_SLACK_S at `v_max` without odometry
+        seeing it."""
         logger = logger or self.logger
         if abs(dist) < tolerance:
             return True
@@ -244,6 +260,7 @@ class Mobility:
                 return True
             x0, y0 = xyt[0], xyt[1]
             err = abs(dist)
+            commanded_m = 0.0
             t0 = time.time()
             while time.time() - t0 < timeout:
                 xyt = get_xyt()
@@ -253,9 +270,16 @@ class Mobility:
                 err = abs(dist) - math.hypot(xyt[0] - x0, xyt[1] - y0)
                 if err < tolerance:
                     return True
+                if commanded_m > abs(dist) + v_max * MOVE_SLACK_S:
+                    logger.warning(
+                        f"[mobility] drive commanded {commanded_m:.2f} m for {dist:.2f} m "
+                        f"and odometry is still {err:.2f} m short — stopping"
+                    )
+                    return False
                 v = math.copysign(max(v_min, min(v_max, kp * err)), dist)
                 self.send_cmd_vel(v, 0.0, 0.15)
                 cancellable_sleep(0.08)
+                commanded_m += abs(v) * 0.08
             logger.warning(f"[mobility] drive timed out after {timeout}s ({dist:.2f} m requested, {err:.2f} m short)")
             return False
         finally:

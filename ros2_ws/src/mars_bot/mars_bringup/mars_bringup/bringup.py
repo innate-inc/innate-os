@@ -20,6 +20,10 @@ from tf2_ros import TransformBroadcaster
 from mars_bringup.battery import BatteryManager
 from mars_bringup.i2c import I2CManager
 
+# The MCU's read path can wedge while commands still reach the motors. Re-stamping the
+# last pose would look like healthy 30 Hz odometry to every consumer; silence fails loudly.
+MCU_SILENCE_S = 1.0
+
 
 class Bringup(Node):
     def __init__(self, debug=False):
@@ -139,6 +143,7 @@ class Bringup(Node):
 
         # Pose history for twist estimation: (monotonic time, x, y, yaw)
         self._twist_history = deque()
+        self._mcu_silent = False
 
         # Create battery state publisher
         self.battery_pub = self.create_publisher(
@@ -234,7 +239,11 @@ class Bringup(Node):
         return response
 
     def _publish_odometry(self):
-        """Publish odometry data, transform, and battery state from I2C readings."""
+        """Publish the MCU's latest pose as /odom and odom->base_link; nothing while the MCU is silent."""
+        mcu_silent = time.monotonic() - self.i2c_manager.last_pose_time > MCU_SILENCE_S
+        self._report_mcu_silence(mcu_silent)
+        if mcu_silent:
+            return
         transform = self.i2c_manager.current_transform
 
         # Always stamp with current time so downstream consumers (AMCL, costmaps)
@@ -274,6 +283,18 @@ class Bringup(Node):
 
         # Publish the odometry message
         self.odom_pub.publish(odom)
+
+    def _report_mcu_silence(self, mcu_silent: bool) -> None:
+        if mcu_silent == self._mcu_silent:
+            return
+        self._mcu_silent = mcu_silent
+        if mcu_silent:
+            self.get_logger().error(
+                f"No pose from the drive MCU for {MCU_SILENCE_S:.0f} s: /odom and odom->base_link are paused "
+                "until it answers. `innate restart` re-initializes the I2C link."
+            )
+        else:
+            self.get_logger().warning("The drive MCU answers again: /odom resumed")
 
     def _publish_battery(self):
         """Publish battery state at low frequency (0.2Hz)."""
